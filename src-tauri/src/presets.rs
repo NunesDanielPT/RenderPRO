@@ -688,9 +688,33 @@ pub enum Encoder {
     Cpu,
     /// NVENC (gráfica NVIDIA).
     Nvenc,
+    /// Quick Sync (gráfica Intel).
+    Qsv,
+    /// AMF (gráfica AMD).
+    Amf,
 }
 
-/// O NVENC serve para este plano? (limites de tamanho do hardware)
+impl Encoder {
+    /// Codifica na placa gráfica?
+    pub fn is_gpu(self) -> bool {
+        self != Encoder::Cpu
+    }
+    /// Nome do codificador no ffmpeg.
+    pub fn ffmpeg_name(self, c: Codec) -> &'static str {
+        match (self, c) {
+            (Encoder::Nvenc, Codec::H265) => "hevc_nvenc",
+            (Encoder::Nvenc, _) => "h264_nvenc",
+            (Encoder::Qsv, Codec::H265) => "hevc_qsv",
+            (Encoder::Qsv, _) => "h264_qsv",
+            (Encoder::Amf, Codec::H265) => "hevc_amf",
+            (Encoder::Amf, _) => "h264_amf",
+            (Encoder::Cpu, Codec::H265) => "libx265",
+            (Encoder::Cpu, _) => "libx264",
+        }
+    }
+}
+
+/// A placa gráfica serve para este plano? (limites de tamanho do hardware, iguais nas três marcas)
 pub fn nvenc_fits(p: &Plan) -> bool {
     let (max, min_w, min_h) = match p.codec {
         Codec::H264 => (4096, 160, 64),
@@ -753,6 +777,30 @@ pub fn ffmpeg_args_with(
             };
             let chunks = p.chunks.max(1).to_string();
             push(&["-c:v", "hap", "-format", fmt, "-compressor", "snappy", "-chunks", &chunks]);
+        }
+        Codec::H264 | Codec::H265 if enc == Encoder::Qsv || enc == Encoder::Amf => {
+            // Intel e AMD: VBR com teto, para manter o limite de bitrate dos players
+            let mut mr = max_rate_kbps(p.out_w, p.out_h, fps, s.quality);
+            if p.codec == Codec::H265 {
+                mr = mr * 7 / 10;
+            }
+            let (b, mrs, bs) = (format!("{}k", mr * 6 / 10), format!("{mr}k"), format!("{}k", mr * 2));
+            let profile = if p.codec == Codec::H264 { "high" } else { "main" };
+            push(&["-c:v", enc.ffmpeg_name(p.codec)]);
+            if enc == Encoder::Qsv {
+                push(&[
+                    "-preset", "slow", "-b:v", &b, "-maxrate", &mrs, "-bufsize", &bs, "-profile:v", profile, "-pix_fmt", "nv12",
+                    "-g", &g, "-bf", "2", "-flags", "+cgop", "-idr_interval", "0", "-adaptive_i", "0", "-adaptive_b", "0",
+                ]);
+            } else {
+                push(&[
+                    "-quality", "quality", "-rc", "vbr_peak", "-b:v", &b, "-maxrate", &mrs, "-bufsize", &bs, "-profile:v", profile,
+                    "-pix_fmt", "nv12", "-g", &g,
+                ]);
+            }
+            if p.codec == Codec::H265 {
+                push(&["-tag:v", "hvc1"]);
+            }
         }
         Codec::H264 | Codec::H265 if enc == Encoder::Nvenc => {
             let cq = nvenc_cq(p.codec, s.quality).to_string();
@@ -1000,6 +1048,22 @@ mod tests {
         assert!(!nvenc_fits(&build_plan(&info(5000, 1080), &s4, &never)));
         assert!(!nvenc_fits(&build_plan(&info(1920, 1080), &RenderSettings::default(), &never))); // HAP
     }
+    #[test]
+    fn intel_and_amd_args() {
+        let s = RenderSettings { player: Player::Videohost, preset: "h264".into(), ..Default::default() };
+        let i = info(1920, 1080);
+        let p = build_plan(&i, &s, &never);
+        let q = ffmpeg_args_with(&i, &s, &p, None, "o", Encoder::Qsv).join(" ");
+        assert!(q.contains("-c:v h264_qsv") && q.contains("-maxrate") && q.contains("-pix_fmt nv12") && q.contains("+cgop"), "{q}");
+        let a = ffmpeg_args_with(&i, &s, &p, None, "o", Encoder::Amf).join(" ");
+        assert!(a.contains("-c:v h264_amf") && a.contains("vbr_peak") && a.contains("-maxrate"), "{a}");
+        let s5 = RenderSettings { player: Player::Custom, preset: "h265".into(), ..Default::default() };
+        let p5 = build_plan(&i, &s5, &never);
+        let h = ffmpeg_args_with(&i, &s5, &p5, None, "o", Encoder::Amf).join(" ");
+        assert!(h.contains("-c:v hevc_amf") && h.contains("hvc1"), "{h}");
+        assert!(Encoder::Qsv.is_gpu() && !Encoder::Cpu.is_gpu());
+    }
+
 
     #[test]
     fn custom_fit_letterboxes() {

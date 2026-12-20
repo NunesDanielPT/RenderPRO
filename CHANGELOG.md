@@ -1,5 +1,11 @@
 # RenderPRO — novidades
 
+## 0.3.0
+
+- H.264 e H.265 pela placa gráfica de qualquer marca: NVIDIA (NVENC), Intel (Quick Sync) ou AMD (AMF) / H.264 and H.265 on any graphics card: NVIDIA, Intel or AMD
+- Ao abrir testa as três e fica com a primeira que funcionar; Definições → Geral mostra qual
+- Se a placa falhar, ou o ficheiro não passar na verificação, o vídeo é refeito pela CPU, como antes
+
 ## 0.2.0
 
 - H.264 e H.265 pela gráfica NVIDIA (NVENC): muito mais rápido nas RTX / H.264 and H.265 on the NVIDIA GPU (NVENC)

@@ -92,39 +92,62 @@ pub async fn ffmpeg_version() -> Option<String> {
     Some(first.split_whitespace().nth(2).unwrap_or(&first).to_string())
 }
 
-// ---------------------------------------------------------------- NVENC
+// ---------------------------------------------------------------- placa gráfica (NVIDIA, Intel, AMD)
 
 #[derive(Clone, Copy, Debug, Default, Serialize, PartialEq)]
 pub struct GpuCaps {
     pub h264: bool,
     pub hevc: bool,
+    /// Quem codifica cada formato na placa (None = só CPU).
+    pub h264_enc: Option<Encoder>,
+    pub hevc_enc: Option<Encoder>,
+    /// Marca, para mostrar: "NVIDIA", "Intel", "AMD" ou "".
+    pub vendor: &'static str,
+}
+
+fn vendor_of(e: Option<Encoder>) -> &'static str {
+    match e {
+        Some(Encoder::Nvenc) => "NVIDIA",
+        Some(Encoder::Qsv) => "Intel",
+        Some(Encoder::Amf) => "AMD",
+        _ => "",
+    }
 }
 
 static GPU: OnceLock<GpuCaps> = OnceLock::new();
 
-/// Testa o NVENC a sério (codifica 5 frames): o encoder estar compilado não chega —
-/// é preciso uma gráfica NVIDIA e um driver recente.
+/// Testa a sério (codifica 5 frames) o NVENC, o Quick Sync e o AMF, por esta ordem: o encoder
+/// estar compilado não chega — é preciso a gráfica e um driver recente. Fica o primeiro que funcionar.
 pub async fn detect_gpu() -> GpuCaps {
     if let Some(c) = GPU.get() {
         return *c;
     }
     let caps = if std::env::var("RENDERPRO_FORCE_NVENC").is_ok() {
-        GpuCaps { h264: true, hevc: true }
+        GpuCaps { h264: true, hevc: true, h264_enc: Some(Encoder::Nvenc), hevc_enc: Some(Encoder::Nvenc), vendor: "NVIDIA" }
     } else {
         async fn works(enc: &str) -> bool {
             let fut = command(&tools().ffmpeg, false)
                 .args([
                     "-hide_banner", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25", "-frames:v", "5",
-                    "-pix_fmt", "yuv420p", "-c:v", enc, "-f", "null", "-",
+                    "-pix_fmt", "nv12", "-c:v", enc, "-f", "null", "-",
                 ])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
             matches!(tokio::time::timeout(Duration::from_secs(20), fut).await, Ok(Ok(st)) if st.success())
         }
-        GpuCaps { h264: works("h264_nvenc").await, hevc: works("hevc_nvenc").await }
+        async fn first(c: Codec) -> Option<Encoder> {
+            for e in [Encoder::Nvenc, Encoder::Qsv, Encoder::Amf] {
+                if works(e.ffmpeg_name(c)).await {
+                    return Some(e);
+                }
+            }
+            None
+        }
+        let (h264_enc, hevc_enc) = (first(Codec::H264).await, first(Codec::H265).await);
+        GpuCaps { h264: h264_enc.is_some(), hevc: hevc_enc.is_some(), h264_enc, hevc_enc, vendor: vendor_of(h264_enc.or(hevc_enc)) }
     };
-    log(&format!("NVENC: H.264 {} · H.265 {}", caps.h264, caps.hevc));
+    log(&format!("Placa gráfica: H.264 {:?} · H.265 {:?}", caps.h264_enc, caps.hevc_enc));
     let _ = GPU.set(caps);
     caps
 }
@@ -136,15 +159,15 @@ pub fn gpu_caps() -> GpuCaps {
 /// Testes: obriga a tentar o NVENC mesmo sem gráfica (para provar o recurso à CPU).
 pub static FORCE_NVENC_TRY: AtomicBool = AtomicBool::new(false);
 
-fn nvenc_for(c: Codec) -> bool {
+fn gpu_for(c: Codec) -> Option<Encoder> {
     if FORCE_NVENC_TRY.load(Ordering::SeqCst) && matches!(c, Codec::H264 | Codec::H265) {
-        return true;
+        return Some(Encoder::Nvenc);
     }
     let g = gpu_caps();
     match c {
-        Codec::H264 => g.h264,
-        Codec::H265 => g.hevc,
-        _ => false,
+        Codec::H264 => g.h264_enc,
+        Codec::H265 => g.hevc_enc,
+        _ => None,
     }
 }
 
@@ -590,15 +613,17 @@ async fn render_inner(app: &Emit, id: &str, path: &str, s: &RenderSettings, canc
         }
     }
 
-    // 2) render para o temporário — NVENC primeiro (se escolhido e disponível), CPU como rede de segurança
+    // 2) render para o temporário — placa gráfica primeiro (se escolhida e disponível), CPU como rede de segurança
     let temp = temp_path(&final_path);
     let cleanup = |t: &Path| {
         let _ = std::fs::remove_file(t);
         pending_edit(t, false);
     };
     let mut encoders = vec![];
-    if s.gpu && nvenc_fits(&plan) && nvenc_for(plan.codec) {
-        encoders.push(Encoder::Nvenc);
+    if s.gpu && nvenc_fits(&plan) {
+        if let Some(e) = gpu_for(plan.codec) {
+            encoders.push(e);
+        }
     }
     encoders.push(Encoder::Cpu);
 
@@ -636,8 +661,8 @@ async fn render_inner(app: &Emit, id: &str, path: &str, s: &RenderSettings, canc
             Err(e) => {
                 cleanup(&temp);
                 last_err = e.code();
-                if enc == Encoder::Nvenc {
-                    log(&format!("NVENC falhou ({last_err}); a repetir com a CPU"));
+                if enc.is_gpu() {
+                    log(&format!("{enc:?} falhou ({last_err}); a repetir com a CPU"));
                     warnings.push(Note { key: "warn.nvenc_fallback".into(), args: vec![] });
                     continue;
                 }
@@ -649,16 +674,19 @@ async fn render_inner(app: &Emit, id: &str, path: &str, s: &RenderSettings, canc
         emit(app, id, "verify", 0.0, 0.0, 0.0, 0.0);
         if let Err(e) = verify(app, id, &temp, &plan, s, cancel).await {
             cleanup(&temp);
-            if e != "cancelled" && enc == Encoder::Nvenc {
-                log(&format!("Ficheiro do NVENC não passou na verificação ({e}); a repetir com a CPU"));
+            if e != "cancelled" && enc.is_gpu() {
+                log(&format!("Ficheiro da placa ({enc:?}) não passou na verificação ({e}); a repetir com a CPU"));
                 warnings.push(Note { key: "warn.nvenc_fallback".into(), args: vec![] });
                 last_err = e;
                 continue;
             }
             return Err(e);
         }
-        // linhas de erro que não sejam do próprio NVENC = problemas no original
-        if let Some(l) = enc_lines.iter().find(|l| !l.to_lowercase().contains("nvenc")) {
+        // linhas de erro que não sejam do próprio codificador da placa = problemas no original
+        if let Some(l) = enc_lines.iter().find(|l| {
+            let l = l.to_lowercase();
+            !["nvenc", "qsv", "amf", "mfx", "d3d11"].iter().any(|k| l.contains(k))
+        }) {
             warnings.push(Note { key: "warn.source_errors".into(), args: vec![l.chars().take(160).collect()] });
         }
         used = enc;
